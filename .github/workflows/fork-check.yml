@@ -1,0 +1,36 @@
+name: fork check
+on:
+  push:
+    tags: ["fork-check-*"]
+permissions:
+  contents: read
+env:
+  UV_TORCH_BACKEND: "cpu"
+jobs:
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        ref: ["7373f08a0edbe10dde64c3fda797f3834bd352d8", "fix/coco-class-names"]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "${{ matrix.ref }}" }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { version: "0.9.26", python-version: "3.12", activate-environment: true }
+      - run: uv pip install -e ".[train,augment,cli,visual,data]" --group tests
+      - env: { TMPDIR: "${{ runner.temp }}" }
+        run: |
+          uv run --no-sync pytest src/ tests/ scripts/ -n 4 --color=no \
+            -m "not gpu and not coco17 and not integration and not xla and not tpu" \
+            --ignore=tests/run_smoke_all_models.py --ignore=tests/legacy/test_checkpoint_compat.py --timeout=420
+  pre-commit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { ref: "fix/coco-class-names" }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { version: "0.9.26", python-version: "3.12" }
+      - run: uvx pre-commit run --all-files
