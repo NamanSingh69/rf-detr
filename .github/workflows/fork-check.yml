@@ -11,55 +11,47 @@ env:
   FORK: https://github.com/NamanSingh69/supervision
   BRANCH: perf/png-size
 jobs:
-  tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { code: main, os: ubuntu-latest, python: "3.13", kind: none }
-          - { code: main, os: ubuntu-latest, python: "3.13", kind: opencv-python }
-          - { code: main, os: windows-latest, python: "3.13", kind: none }
-          - { code: ours, os: ubuntu-latest, python: "3.10", kind: none }
-          - { code: ours, os: ubuntu-latest, python: "3.11", kind: none }
-          - { code: ours, os: ubuntu-latest, python: "3.12", kind: none }
-          - { code: ours, os: ubuntu-latest, python: "3.13", kind: none }
-          - { code: ours, os: windows-latest, python: "3.10", kind: none }
-          - { code: ours, os: windows-latest, python: "3.13", kind: none }
-          - { code: ours, os: macos-latest, python: "3.13", kind: none }
-          - { code: ours, os: ubuntu-latest, python: "3.13", kind: opencv-python }
-          - { code: ours, os: windows-latest, python: "3.13", kind: opencv-python }
-          - { code: ours, os: macos-latest, python: "3.13", kind: opencv-python }
-          - { code: ours, os: ubuntu-latest, python: "3.13", kind: opencv-python-headless }
-          - { code: ours, os: ubuntu-latest, python: "3.10", kind: minimum }
-          - { code: ours, os: ubuntu-latest, python: "3.13", kind: torch }
-          - { code: ours, os: ubuntu-latest, python: "3.13", kind: docs-examples }
-          - { code: ours, os: ubuntu-latest, python: "3.13", kind: docs-build }
-          - { code: ours, os: ubuntu-latest, python: "3.13", kind: hooks }
-    name: ${{ matrix.code }} ${{ matrix.os }} ${{ matrix.python }} ${{ matrix.kind }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+  hooks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: { python-version: "${{ matrix.python }}", enable-cache: false, activate-environment: true }
+        with: { python-version: "3.11", enable-cache: false, activate-environment: true }
       - run: |
           git clone -q "$UPSTREAM" code && cd code
-          if [ "${{ matrix.code }}" = ours ]; then git fetch -q "$FORK" "$BRANCH" && git checkout -q FETCH_HEAD; fi
-          git log --oneline -3
-          kind="${{ matrix.kind }}"
-          uv venv -q --clear && source .venv/$([ "$RUNNER_OS" = Windows ] && echo Scripts || echo bin)/activate
-          case "$kind" in
-            hooks) uvx pre-commit run --from-ref origin/develop --to-ref HEAD --show-diff-on-failure; exit ;;
-            docs-build) uv sync --frozen --group docs --extra metrics; mkdocs build; exit ;;
-            minimum)
-              uv run --no-project --python 3.12 --with packaging .github/scripts/pin_minimum_dependencies.py > minimum-requirements.txt
-              uv pip install -e . --group dev && uv pip install -r minimum-requirements.txt
-              PYTEST_ADDOPTS='-m "not metrics"' python -m pytest src/ tests/ --strict-markers -q -rfE; exit ;;
-          esac
-          uv sync --frozen --group dev --extra metrics --extra coco
-          case "$kind" in
-            opencv*) uv sync --frozen --inexact --group "$kind" ;;
-            torch) UV_TORCH_BACKEND=cpu uv pip install --group torch; export OMP_NUM_THREADS=1 ;;
-            docs-examples) phmdoctest pyproject.toml; pytest doc-tests -q -k "not test_nothing_passes"; exit ;;
-          esac
-          python -c "from supervision import _cv2; print('backend', _cv2.BACKEND_NAME)"
-          pytest src/ tests/ -q -rfE
+          git fetch -q "$FORK" "$BRANCH" && git checkout -q FETCH_HEAD
+          uvx --python 3.11 pre-commit run --from-ref origin/develop --to-ref HEAD --show-diff-on-failure
+  speed:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { python-version: "3.13", enable-cache: false }
+      - run: |
+          git clone -q "$UPSTREAM" new && cp -r new old && cd new
+          git fetch -q "$FORK" "$BRANCH" && git checkout -q FETCH_HEAD
+          uv sync -q --frozen --group dev --extra metrics --extra coco --group opencv-python
+          cat > ../mk.py <<'EOP'
+          import sys,os,numpy as np
+          from PIL import Image,ImageFilter
+          r=sys.argv[1]; os.makedirs(r+"/images",exist_ok=True); os.makedirs(r+"/labels",exist_ok=True)
+          rng=np.random.default_rng(0)
+          g=np.stack(np.meshgrid(np.linspace(0,200,1920),np.linspace(0,200,1080)),-1)
+          for i in range(100):
+              a=np.dstack([g[...,0],g[...,1],(g[...,0]+i)%200])+rng.normal(20,3,(1080,1920,3))
+              Image.fromarray(a.clip(0,255).astype("uint8")).save(f"{r}/images/{i:03}.png",compress_level=1)
+              open(f"{r}/labels/{i:03}.txt","w").write("0 0.5 0.5 0.2 0.2\n")
+          open(r+"/data.yaml","w").write("nc: 1\nnames: [a]\n")
+          EOP
+          cat > ../t.py <<'EOP'
+          import sys,time,supervision as sv
+          r=sys.argv[1]; n=int(sys.argv[2]); w=[];
+          def m(f):
+              a,c=time.perf_counter(),time.process_time(); x=f(); return x,(round(time.perf_counter()-a,2),round(time.process_time()-c,2))
+          for _ in range(n):
+              d,a=m(lambda: sv.DetectionDataset.from_yolo(r+"/images",r+"/labels",r+"/data.yaml")); _,b=m(lambda: d.as_coco(annotations_path=r+"/out.json")); w.append((a,b))
+          print("old" if "old" in sv.__file__ else "new","(wall,cpu) yolo/coco:",*w)
+          EOP
+          P=$PWD/.venv/bin/python; cd ..; $P mk.py ds; cat ds/images/* > /dev/null
+          for k in 1 2 3; do PYTHONPATH=old/src $P t.py ds 2; PYTHONPATH=new/src $P t.py ds 2; done
+          $P -c "import sys,PIL;print(sys.version[:7],PIL.__version__)"; ls -l ds/images | sed -n 2p
