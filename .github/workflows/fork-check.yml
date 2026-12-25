@@ -7,65 +7,59 @@ permissions:
 defaults:
   run: { shell: bash }
 env:
-  UPSTREAM: https://github.com/roboflow/trackers
-  FORK: https://github.com/NamanSingh69/trackers
-  BRANCH: fix/valid-tracked-objects-boxes
+  UPSTREAM: https://github.com/roboflow/supervision
+  FORK: https://github.com/NamanSingh69/supervision
+  BRANCH: perf/png-size
 jobs:
   tests:
     strategy:
       fail-fast: false
       matrix:
-        code: [ours]
-        os: [ubuntu-latest, windows-latest, macos-latest]
-        python: ["3.10", "3.11", "3.12", "3.13"]
         include:
-          - { code: main, os: ubuntu-latest, python: "3.12" }
-          - { code: main, os: windows-latest, python: "3.12" }
-          - { code: main, os: macos-latest, python: "3.12" }
+          - { code: main, os: ubuntu-latest, python: "3.13", kind: none }
+          - { code: main, os: ubuntu-latest, python: "3.13", kind: opencv-python }
+          - { code: main, os: windows-latest, python: "3.13", kind: none }
+          - { code: ours, os: ubuntu-latest, python: "3.10", kind: none }
+          - { code: ours, os: ubuntu-latest, python: "3.11", kind: none }
+          - { code: ours, os: ubuntu-latest, python: "3.12", kind: none }
+          - { code: ours, os: ubuntu-latest, python: "3.13", kind: none }
+          - { code: ours, os: windows-latest, python: "3.10", kind: none }
+          - { code: ours, os: windows-latest, python: "3.13", kind: none }
+          - { code: ours, os: macos-latest, python: "3.13", kind: none }
+          - { code: ours, os: ubuntu-latest, python: "3.13", kind: opencv-python }
+          - { code: ours, os: windows-latest, python: "3.13", kind: opencv-python }
+          - { code: ours, os: macos-latest, python: "3.13", kind: opencv-python }
+          - { code: ours, os: ubuntu-latest, python: "3.13", kind: opencv-python-headless }
+          - { code: ours, os: ubuntu-latest, python: "3.10", kind: minimum }
+          - { code: ours, os: ubuntu-latest, python: "3.13", kind: torch }
+          - { code: ours, os: ubuntu-latest, python: "3.13", kind: docs-examples }
+          - { code: ours, os: ubuntu-latest, python: "3.13", kind: docs-build }
+          - { code: ours, os: ubuntu-latest, python: "3.13", kind: hooks }
+    name: ${{ matrix.code }} ${{ matrix.os }} ${{ matrix.python }} ${{ matrix.kind }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    steps:
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: { python-version: "${{ matrix.python }}", enable-cache: false }
-      - run: |
-          git clone -q "$UPSTREAM" code && cd code
-          if [ "${{ matrix.code }}" = ours ]; then git fetch -q "$FORK" "$BRANCH" && git checkout -q FETCH_HEAD; fi
-          git log --oneline -3
-          uv sync --frozen --group dev --extra tune
-          uv run python -c "import trackers"
-          uv run pytest -m "not integration" -q -rfE
-  integration:
-    strategy:
-      fail-fast: false
-      matrix:
-        code: [main, ours]
-    runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: { python-version: "3.12", enable-cache: false }
+        with: { python-version: "${{ matrix.python }}", enable-cache: false, activate-environment: true }
       - run: |
           git clone -q "$UPSTREAM" code && cd code
           if [ "${{ matrix.code }}" = ours ]; then git fetch -q "$FORK" "$BRANCH" && git checkout -q FETCH_HEAD; fi
           git log --oneline -3
-          uv sync --frozen --group dev --extra reid
-          uv run pytest -m integration -v --tb=short
-  docs-and-hooks:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        task: [docs, hooks]
-    steps:
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: { python-version: "3.11", enable-cache: false }
-      - run: |
-          git clone -q "$UPSTREAM" code && cd code
-          git fetch -q "$FORK" "$BRANCH" && git checkout -q FETCH_HEAD
-          if [ "${{ matrix.task }}" = docs ]; then
-            uv sync --frozen --group docs
-            SITE_URL=https://trackers.roboflow.com/latest/ uv run mkdocs build
-          else
-            uvx pre-commit run --from-ref origin/develop --to-ref HEAD --show-diff-on-failure
-          fi
+          kind="${{ matrix.kind }}"
+          uv venv -q --clear && source .venv/$([ "$RUNNER_OS" = Windows ] && echo Scripts || echo bin)/activate
+          case "$kind" in
+            hooks) uvx pre-commit run --from-ref origin/develop --to-ref HEAD --show-diff-on-failure; exit ;;
+            docs-build) uv sync --frozen --group docs --extra metrics; mkdocs build; exit ;;
+            minimum)
+              uv run --no-project --python 3.12 --with packaging .github/scripts/pin_minimum_dependencies.py > minimum-requirements.txt
+              uv pip install -e . --group dev && uv pip install -r minimum-requirements.txt
+              PYTEST_ADDOPTS='-m "not metrics"' python -m pytest src/ tests/ --strict-markers -q -rfE; exit ;;
+          esac
+          uv sync --frozen --group dev --extra metrics --extra coco
+          case "$kind" in
+            opencv*) uv sync --frozen --inexact --group "$kind" ;;
+            torch) UV_TORCH_BACKEND=cpu uv pip install --group torch; export OMP_NUM_THREADS=1 ;;
+            docs-examples) phmdoctest pyproject.toml; pytest doc-tests -q -k "not test_nothing_passes"; exit ;;
+          esac
+          python -c "from supervision import _cv2; print('backend', _cv2.BACKEND_NAME)"
+          pytest src/ tests/ -q -rfE
