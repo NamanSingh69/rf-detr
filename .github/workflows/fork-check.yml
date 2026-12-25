@@ -4,73 +4,36 @@ on:
     tags: ["fork-check-*"]
 permissions:
   contents: read
-env:
-  UV_TORCH_BACKEND: "cpu"
-  TOKENIZERS_PARALLELISM: "false"
 jobs:
-  check:
-    name: "${{ matrix.p.id }} ${{ matrix.side }}"
+  sktime:
     strategy:
       fail-fast: false
       matrix:
-        side: [main, ours]
-        p:
-          - { id: openlibrary, repo: internetarchive/openlibrary, base: master, branch: 7381/fix/redirect-moved-edition, py: "3.14.5" }
-          - { id: docling-core, repo: docling-project/docling-core, base: main, branch: hybrid-chunker-list-children, py: "3.12" }
-          - { id: torchmetrics, repo: Lightning-AI/torchmetrics, base: master, branch: negate-metric, py: "3.12" }
-          - { id: sentence-transformers, repo: huggingface/sentence-transformers, base: main, branch: no-duplicates-dataset-transform, py: "3.12" }
-          - { id: sktime, repo: sktime/sktime, base: main, branch: scipydist-colalign, py: "3.12" }
-          - { id: trimesh, repo: mikedh/trimesh, base: main, branch: simplify-merge-colinear-units, py: "3.13" }
-          - { id: supervision, repo: roboflow/supervision, base: develop, branch: perf/halo-pixels, py: "3.12" }
+        scipy: ["1.16", "1.17", "1.18"]
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    timeout-minutes: 20
     steps:
-      - name: Get the code
-        env: { REPO: "${{ matrix.p.repo }}", ID: "${{ matrix.p.id }}", BASE: "${{ matrix.p.base }}", BRANCH: "${{ matrix.p.branch }}", SIDE: "${{ matrix.side }}" }
-        run: |
+      - run: |
           git config --global user.name ci && git config --global user.email ci@localhost
-          git clone -q --filter=blob:none -b "$BASE" "https://github.com/$REPO" code && cd code
-          git fetch -q "https://github.com/NamanSingh69/$ID" "$BRANCH"
-          git diff --name-only --diff-filter=d "HEAD...FETCH_HEAD" > ../changed.txt
-          if [ "$SIDE" = ours ]; then git merge --no-edit FETCH_HEAD; fi
-          git submodule update -q --init --recursive
-          git log --oneline -3; cat ../changed.txt
+          git clone -q --filter=blob:none https://github.com/sktime/sktime code && cd code
+          git fetch -q https://github.com/NamanSingh69/sktime check/scipydist && git merge --no-edit FETCH_HEAD
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: { python-version: "${{ matrix.p.py }}", activate-environment: true, enable-cache: false }
-      - name: Style of the changed files
-        if: matrix.side == 'ours'
-        continue-on-error: true
-        working-directory: code
+        with: { python-version: "3.12", activate-environment: true, enable-cache: false }
+      - working-directory: code
         run: |
-          [ -f .pre-commit-config.yaml ] && uvx pre-commit run --color never --show-diff-on-failure --files $(cat ../changed.txt)
-      - name: Tests
-        working-directory: code
-        env: { ID: "${{ matrix.p.id }}" }
+          uv pip install '.[dev]' "scipy==${{ matrix.scipy }}.*"
+          python -m pytest sktime/dists_kernels sktime/alignment sktime/classification/distance_based -n 4 -q -rf
+  docling-types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - run: |
+          git config --global user.name ci && git config --global user.email ci@localhost
+          git clone -q --filter=blob:none https://github.com/docling-project/docling-core code && cd code
+          git fetch -q https://github.com/NamanSingh69/docling-core hybrid-chunker-list-children && git merge --no-edit FETCH_HEAD
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { python-version: "3.10", enable-cache: false }
+      - working-directory: code
         run: |
-          set -x
-          unset UV_PROJECT_ENVIRONMENT
-          case "$ID" in
-            openlibrary)
-              uv sync --locked --active && make git
-              make test-py PYTEST_ARGS=". --doctest-modules -n 2" ;;
-            docling-core)
-              uv sync --active --frozen --all-extras --all-packages
-              pytest tests -q -rf; prc=$?
-              pytest packages/dclq/tests -q -rf && exit $prc ;;
-            torchmetrics)
-              uv pip install . -U setuptools -r requirements/_devel.txt
-              cd tests && python -c "from urllib.request import urlretrieve as u; u('https://pl-public-data.s3.amazonaws.com/metrics/data.zip','data.zip')" && unzip -qo data.zip
-              python -m pytest unittests/bases -m "not DDP" -n 4 -q -rf ;;
-            sentence-transformers)
-              echo pyctcdecode > excludes.txt
-              uv pip install '.[train,merge]' --group test --excludes excludes.txt && uv pip install model2vec
-              python -m pytest tests/ -q -rf ;;
-            sktime)
-              uv pip install '.[dev]'
-              python -m pytest sktime/dists_kernels sktime/alignment sktime/classification/distance_based -n 4 -q -rf ;;
-            trimesh)
-              uv pip install '.[easy,test]' ruff && ruff check . && pytest -q -rf ;;
-            supervision)
-              uv sync --active --frozen --group dev --extra metrics
-              pytest tests -q -rf -n 4 || pytest tests -q -rf ;;
-          esac
+          uv sync --frozen --all-extras --all-packages
+          uv run --no-sync prek run --all-files
