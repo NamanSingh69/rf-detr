@@ -5,35 +5,45 @@ on:
 permissions:
   contents: read
 jobs:
-  sktime:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: NamanSingh69/unstructured, ref: fix/table-cell-inline-markup }
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { python-version: "3.12", enable-cache: false }
+      - run: uv sync --locked --only-group lint && make check
+  unstructured:
     strategy:
       fail-fast: false
       matrix:
-        scipy: ["1.16", "1.17", "1.18"]
+        code: [main, ours]
+        part: [html, other-partition, rest]
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 60
+    container:
+      image: quay.io/unstructured-io/unstructured@sha256:d20da815c7ae1b42c22ef925bd7dd95cd376eb099a6b07dea72c1232691407df
+    defaults:
+      run: { shell: bash }
+    env: { DO_NOT_TRACK: "1" }
     steps:
       - run: |
+          git config --global --add safe.directory '*'
           git config --global user.name ci && git config --global user.email ci@localhost
-          git clone -q --filter=blob:none https://github.com/sktime/sktime code && cd code
-          git fetch -q https://github.com/NamanSingh69/sktime check/scipydist && git merge --no-edit FETCH_HEAD
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: { python-version: "3.12", activate-environment: true, enable-cache: false }
+          git clone -q --filter=blob:none https://github.com/Unstructured-IO/unstructured code && cd code
+          if [ "${{ matrix.code }}" = ours ]; then
+            git fetch -q https://github.com/NamanSingh69/unstructured fix/table-cell-inline-markup
+            git merge --no-edit FETCH_HEAD
+          fi
+          git log --oneline -2
+          UV_PYTHON_DOWNLOADS=automatic uv python install 3.12
+          uv sync --locked --python "$(uv python find 3.12)" --all-extras --all-groups
       - working-directory: code
         run: |
-          uv pip install '.[dev]' "scipy==${{ matrix.scipy }}.*"
-          python -m pytest sktime/dists_kernels sktime/alignment sktime/classification/distance_based -n 4 -q -rf
-  docling-types:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - run: |
-          git config --global user.name ci && git config --global user.email ci@localhost
-          git clone -q --filter=blob:none https://github.com/docling-project/docling-core code && cd code
-          git fetch -q https://github.com/NamanSingh69/docling-core hybrid-chunker-list-children && git merge --no-edit FETCH_HEAD
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: { python-version: "3.10", enable-cache: false }
-      - working-directory: code
-        run: |
-          uv sync --frozen --all-extras --all-packages
-          uv run --no-sync prek run --all-files
+          case "${{ matrix.part }}" in
+            html) t="test_unstructured/partition/html test_unstructured/partition/test_md.py test_unstructured/partition/test_auto.py test_unstructured/partition/test_email.py test_unstructured/partition/test_msg.py" ;;
+            other-partition) t="test_unstructured/partition --ignore=test_unstructured/partition/html --ignore=test_unstructured/partition/test_md.py --ignore=test_unstructured/partition/test_auto.py --ignore=test_unstructured/partition/test_email.py --ignore=test_unstructured/partition/test_msg.py" ;;
+            rest) t="test_unstructured --ignore=test_unstructured/partition" ;;
+          esac
+          CI=true UNSTRUCTURED_INCLUDE_DEBUG_METADATA=true uv run --no-sync pytest -n auto $t -q -rfE
