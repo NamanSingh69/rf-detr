@@ -4,46 +4,68 @@ on:
     tags: ["fork-check-*"]
 permissions:
   contents: read
+defaults:
+  run: { shell: bash }
+env:
+  UPSTREAM: https://github.com/roboflow/trackers
+  FORK: https://github.com/NamanSingh69/trackers
+  BRANCH: fix/valid-tracked-objects-boxes
 jobs:
-  lint:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        code: [ours]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        python: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          - { code: main, os: ubuntu-latest, python: "3.12" }
+          - { code: main, os: windows-latest, python: "3.12" }
+          - { code: main, os: macos-latest, python: "3.12" }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-        with: { repository: NamanSingh69/unstructured, ref: fix/table-cell-inline-markup }
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: { python-version: "3.12", enable-cache: false }
-      - run: uv sync --locked --only-group lint && make check
-  unstructured:
+        with: { python-version: "${{ matrix.python }}", enable-cache: false }
+      - run: |
+          git clone -q "$UPSTREAM" code && cd code
+          if [ "${{ matrix.code }}" = ours ]; then git fetch -q "$FORK" "$BRANCH" && git checkout -q FETCH_HEAD; fi
+          git log --oneline -3
+          uv sync --frozen --group dev --extra tune
+          uv run python -c "import trackers"
+          uv run pytest -m "not integration" -q -rfE
+  integration:
     strategy:
       fail-fast: false
       matrix:
         code: [main, ours]
-        part: [html, other-partition, rest]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    container:
-      image: quay.io/unstructured-io/unstructured@sha256:d20da815c7ae1b42c22ef925bd7dd95cd376eb099a6b07dea72c1232691407df
-    defaults:
-      run: { shell: bash }
-    env: { DO_NOT_TRACK: "1" }
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { python-version: "3.12", enable-cache: false }
       - run: |
-          git config --global --add safe.directory '*'
-          git config --global user.name ci && git config --global user.email ci@localhost
-          git clone -q --filter=blob:none https://github.com/Unstructured-IO/unstructured code && cd code
-          if [ "${{ matrix.code }}" = ours ]; then
-            git fetch -q https://github.com/NamanSingh69/unstructured fix/table-cell-inline-markup
-            git merge --no-edit FETCH_HEAD
+          git clone -q "$UPSTREAM" code && cd code
+          if [ "${{ matrix.code }}" = ours ]; then git fetch -q "$FORK" "$BRANCH" && git checkout -q FETCH_HEAD; fi
+          git log --oneline -3
+          uv sync --frozen --group dev --extra reid
+          uv run pytest -m integration -v --tb=short
+  docs-and-hooks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [docs, hooks]
+    steps:
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with: { python-version: "3.11", enable-cache: false }
+      - run: |
+          git clone -q "$UPSTREAM" code && cd code
+          git fetch -q "$FORK" "$BRANCH" && git checkout -q FETCH_HEAD
+          if [ "${{ matrix.task }}" = docs ]; then
+            uv sync --frozen --group docs
+            SITE_URL=https://trackers.roboflow.com/latest/ uv run mkdocs build
+          else
+            uvx pre-commit run --from-ref origin/develop --to-ref HEAD --show-diff-on-failure
           fi
-          git log --oneline -2
-          UV_PYTHON_DOWNLOADS=automatic uv python install 3.12
-          uv sync --locked --python "$(uv python find 3.12)" --all-extras --all-groups
-      - working-directory: code
-        run: |
-          case "${{ matrix.part }}" in
-            html) t="test_unstructured/partition/html test_unstructured/partition/test_md.py test_unstructured/partition/test_auto.py test_unstructured/partition/test_email.py test_unstructured/partition/test_msg.py" ;;
-            other-partition) t="test_unstructured/partition --ignore=test_unstructured/partition/html --ignore=test_unstructured/partition/test_md.py --ignore=test_unstructured/partition/test_auto.py --ignore=test_unstructured/partition/test_email.py --ignore=test_unstructured/partition/test_msg.py" ;;
-            rest) t="test_unstructured --ignore=test_unstructured/partition" ;;
-          esac
-          CI=true UNSTRUCTURED_INCLUDE_DEBUG_METADATA=true uv run --no-sync pytest -n auto $t -q -rfE
